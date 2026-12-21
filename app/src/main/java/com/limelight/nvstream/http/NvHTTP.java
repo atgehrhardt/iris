@@ -52,6 +52,7 @@ import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
 
+import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -77,6 +78,8 @@ public class NvHTTP {
 
     private int httpsPort;
     
+    private volatile boolean cancelled;
+    private volatile Call currentCall;
     private OkHttpClient httpClientLongConnectTimeout;
     private OkHttpClient httpClientLongConnectNoReadTimeout;
     private OkHttpClient httpClientShortConnectTimeout;
@@ -188,6 +191,16 @@ public class NvHTTP {
         httpClientLongConnectNoReadTimeout = httpClientLongConnectTimeout.newBuilder()
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .build();
+    }
+
+    // Pollers own a dedicated NvHTTP per address. Cancel the socket even during
+    // body reads, and prevent the next request in a multi-step poll from starting.
+    public void cancelPoll() {
+        cancelled = true;
+        Call call = currentCall;
+        if (call != null) {
+            call.cancel();
+        }
     }
 
     public HttpUrl getHttpsUrl(boolean likelyOnline) throws IOException {
@@ -430,7 +443,12 @@ public class NvHTTP {
     private ResponseBody openHttpConnection(OkHttpClient client, HttpUrl baseUrl, String path, String query) throws IOException {
         HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
         Request request = new Request.Builder().url(completeUrl).get().build();
-        Response response = performAndroidTlsHack(client).newCall(request).execute();
+        Call call = performAndroidTlsHack(client).newCall(request);
+        currentCall = call;
+        if (cancelled) {
+            throw new IOException("Poll cancelled");
+        }
+        Response response = call.execute();
 
         ResponseBody body = response.body();
         
